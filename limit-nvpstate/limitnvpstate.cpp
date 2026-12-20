@@ -2,12 +2,14 @@
 
 #include <about.h>
 #include <config.h>
+#include <display.h>
 #include <log.h>
 #include <nvidia.h>
 #include <utils.h>
 
 #include <QAbstractNativeEventFilter>
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -20,6 +22,7 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSystemTrayIcon>
+#include <QTimer>
 
 #include <tlhelp32.h>
 
@@ -64,6 +67,24 @@ NvU32               gpuCount = 0;
 std::atomic<int> settingGpuIndex{ 0 };
 std::atomic<int> settingPStateLimit{ 8 };
 std::atomic<int> settingPollMs{ 5000 };
+
+// Display reset after a limit is applied (see display.h for why).
+constexpr int RESET_OFF               = 0;
+constexpr int RESET_AFTER_STARTUP     = 1;   // only the limit applied at launch
+constexpr int RESET_AFTER_EVERY_LIMIT = 2;   // every unlimited -> limited transition
+constexpr int RESET_MODE_COUNT        = 3;
+
+constexpr int METHOD_MODE_RESET    = 0;      // re-apply each display's mode (CDS_RESET)
+constexpr int METHOD_DRIVER_HOTKEY = 1;      // Win+Ctrl+Shift+B
+constexpr int RESET_METHOD_COUNT   = 2;
+
+std::atomic<int> settingResetMode{ RESET_OFF };
+std::atomic<int> settingResetMethod{ METHOD_DRIVER_HOTKEY };
+std::atomic<int> settingResetDelayMs{ 3000 };
+
+// Single-shot, GUI-thread timer. Restarting it coalesces several transitions in
+// quick succession (e.g. rapid alt-tabbing) into one reset after things settle.
+std::atomic<QTimer*> displayResetTimer{ nullptr };
 
 // Exception list, compared case-insensitively without allocating.
 //
@@ -110,6 +131,28 @@ void publishExceptions(std::vector<std::wstring> updated) {
     ReleaseSRWLockExclusive(&exceptionsLock);
 }
 
+// Runs on the GUI thread.
+void performDisplayReset() {
+    if (settingResetMethod.load(std::memory_order_relaxed) == METHOD_MODE_RESET) {
+        resetDisplayModes();
+    } else {
+        sendGraphicsDriverResetHotkey();
+    }
+}
+
+// Safe to call from any thread: the timer is only ever touched on its own thread.
+void requestDisplayReset() {
+    QTimer* timer = displayResetTimer.load(std::memory_order_acquire);
+
+    if (!timer) {
+        return;
+    }
+
+    QMetaObject::invokeMethod(timer, [timer]() {
+        timer->start(settingResetDelayMs.load(std::memory_order_relaxed));
+    }, Qt::QueuedConnection);
+}
+
 int applyPState(bool isUnlimit) {
     const int gpuIndex = settingGpuIndex.load(std::memory_order_relaxed);
 
@@ -117,9 +160,20 @@ int applyPState(bool isUnlimit) {
         return 1;
     }
 
-    return setPState(hPhysicalGpus[gpuIndex],
-                     isUnlimit,
-                     static_cast<unsigned int>(settingPStateLimit.load(std::memory_order_relaxed)));
+    bool changed = false;
+
+    const int result = setPState(hPhysicalGpus[gpuIndex],
+                                 isUnlimit,
+                                 static_cast<unsigned int>(settingPStateLimit.load(std::memory_order_relaxed)),
+                                 false,
+                                 &changed);
+
+    if (result == 0 && changed && !isUnlimit &&
+        settingResetMode.load(std::memory_order_relaxed) == RESET_AFTER_EVERY_LIMIT) {
+        requestDisplayReset();
+    }
+
+    return result;
 }
 
 // Constructing a QMessageBox on a non-GUI thread is undefined behaviour. The
@@ -254,37 +308,65 @@ void stopForegroundHook() {
 // Process-running trigger
 // ---------------------------------------------------------------------------
 
+// Returns the pid of the first running process on the exception list, or 0.
+DWORD findExceptedProcess() {
+    DWORD matchedPid = 0;
+
+    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+
+    // CreateToolhelp32Snapshot returns INVALID_HANDLE_VALUE on failure, not
+    // NULL. The original tested `if (!hSnapshot)`, which never fires, so a
+    // failed snapshot fell through into Process32First on a bad handle.
+    if (hSnapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W processEntry;
+        processEntry.dwSize = sizeof(processEntry);
+
+        if (Process32FirstW(hSnapshot, &processEntry)) {
+            do {
+                // szExeFile is already wide. No conversion, no allocation,
+                // no lowercasing, no hashing, no formatted logging.
+                if (isExcepted(processEntry.szExeFile)) {
+                    matchedPid = processEntry.th32ProcessID;
+                    break;
+                }
+            } while (Process32NextW(hSnapshot, &processEntry));
+        }
+
+        CloseHandle(hSnapshot);
+    } else {
+        LOG(L"error: CreateToolhelp32Snapshot failed (%lu)\n", GetLastError());
+    }
+
+    return matchedPid;
+}
+
+// What the given trigger wants right now: true = unlimited. Used to apply the
+// correct state in a single forced call at launch, on a trigger change and on a
+// GPU change, instead of clamping first and unclamping a moment later. Each
+// transition changes the memory clock and can visibly disturb the displays.
+bool triggerWantsUnlimit(int trigger) {
+    if (trigger == TRIGGER_PROCESS_FOREGROUND) {
+        HWND hwnd = GetForegroundWindow();
+        DWORD pid = 0;
+
+        if (hwnd) {
+            GetWindowThreadProcessId(hwnd, &pid);
+        }
+
+        wchar_t processName[MAX_PATH];
+
+        return pid != 0 && getProcessNameByPID(pid, processName, MAX_PATH) && isExcepted(processName);
+    }
+
+    return findExceptedProcess() != 0;
+}
+
 DWORD WINAPI pollProcesses(LPVOID) {
     // This thread must never compete with a game for CPU.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
     for (;;) {
-        DWORD matchedPid = 0;
-
-        HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-
-        // CreateToolhelp32Snapshot returns INVALID_HANDLE_VALUE on failure, not
-        // NULL. The original tested `if (!hSnapshot)`, which never fires, so a
-        // failed snapshot fell through into Process32First on a bad handle.
-        if (hSnapshot != INVALID_HANDLE_VALUE) {
-            PROCESSENTRY32W processEntry;
-            processEntry.dwSize = sizeof(processEntry);
-
-            if (Process32FirstW(hSnapshot, &processEntry)) {
-                do {
-                    // szExeFile is already wide. No conversion, no allocation,
-                    // no lowercasing, no hashing, no formatted logging.
-                    if (isExcepted(processEntry.szExeFile)) {
-                        matchedPid = processEntry.th32ProcessID;
-                        break;
-                    }
-                } while (Process32NextW(hSnapshot, &processEntry));
-            }
-
-            CloseHandle(hSnapshot);
-        } else {
-            LOG(L"error: CreateToolhelp32Snapshot failed (%lu)\n", GetLastError());
-        }
+        const DWORD matchedPid = findExceptedProcess();
 
         if (applyPState(matchedPid != 0) != 0) {
             reportFatalFromWorker("Error: Failed to set P-State");
@@ -382,6 +464,35 @@ void stopAllTriggers() {
     stopForegroundHook();
 }
 
+// Applies whatever `trigger` wants on `gpuIndex` with a single forced call.
+//   isLaunch  true for the state applied when the program starts.
+int applyStateNow(int gpuIndex, int trigger, bool isLaunch) {
+    if (gpuIndex < 0 || static_cast<NvU32>(gpuIndex) >= gpuCount) {
+        return 1;
+    }
+
+    const bool unlimit = triggerWantsUnlimit(trigger);
+    bool       changed = false;
+
+    const int result = setPState(hPhysicalGpus[gpuIndex],
+                                 unlimit,
+                                 static_cast<unsigned int>(settingPStateLimit.load()),
+                                 true,
+                                 &changed);
+
+    if (result == 0 && !unlimit) {
+        const int mode = settingResetMode.load();
+
+        // At launch the driver was free to sit at P0 until now, so the limit is
+        // always a real clock change even though the cache cannot see it.
+        if ((isLaunch && mode != RESET_OFF) || (changed && mode == RESET_AFTER_EVERY_LIMIT)) {
+            requestDisplayReset();
+        }
+    }
+
+    return result;
+}
+
 // ---------------------------------------------------------------------------
 // Session end
 // ---------------------------------------------------------------------------
@@ -427,6 +538,9 @@ limitnvpstate::limitnvpstate(QWidget* parent) : QMainWindow(parent) {
 
 limitnvpstate::~limitnvpstate() {
     stopAllTriggers();
+
+    // The timer is a child of this window and is about to be destroyed.
+    displayResetTimer.store(nullptr, std::memory_order_release);
 
     // Belt and braces: if init() failed partway through, or the process is
     // unwinding for any other reason, never leave the GPU clamped.
@@ -478,6 +592,9 @@ bool limitnvpstate::init() {
     });
 
     // ---- File -> Add To Startup ----
+    // Older versions used a Run-key entry that Windows does not reliably launch
+    // for an elevated program. Move it to the logon task transparently.
+    migrateLegacyStartup();
     ui.actionAddToStartup->setChecked(isAddedToStartup());
 
     connect(ui.actionAddToStartup, &QAction::triggered, this, [this]() {
@@ -499,6 +616,90 @@ bool limitnvpstate::init() {
         about dialog(this);
         dialog.exec();
     });
+
+    // ---- Options -> display reset ----
+    {
+        int mode = config["display_reset_mode"].get<int>();
+        int method = config["display_reset_method"].get<int>();
+        int delayMs = config["display_reset_delay_ms"].get<int>();
+
+        if (mode < 0 || mode >= RESET_MODE_COUNT)       mode = RESET_OFF;
+        if (method < 0 || method >= RESET_METHOD_COUNT) method = METHOD_DRIVER_HOTKEY;
+        if (delayMs < 250)                              delayMs = 250;
+        if (delayMs > 30000)                            delayMs = 30000;
+
+        settingResetMode.store(mode);
+        settingResetMethod.store(method);
+        settingResetDelayMs.store(delayMs);
+    }
+
+    {
+        QTimer* timer = new QTimer(this);
+        timer->setSingleShot(true);
+
+        connect(timer, &QTimer::timeout, this, []() {
+            // A game may have come to the front during the delay; then the
+            // limit is gone and there is nothing to recover from.
+            if (!isPStateUnlimited.load()) {
+                performDisplayReset();
+            }
+        });
+
+        displayResetTimer.store(timer, std::memory_order_release);
+    }
+
+    {
+        QMenu* menuOptions = new QMenu("Options", this);
+        ui.menuBar->insertMenu(ui.menuHelp->menuAction(), menuOptions);
+
+        QMenu*        menuResetMode = menuOptions->addMenu("Reset Displays After Limiting");
+        QActionGroup* modeGroup     = new QActionGroup(this);
+        const char* const modeNames[RESET_MODE_COUNT] = { "Off", "After Startup Only", "After Every Limit" };
+
+        for (int i = 0; i < RESET_MODE_COUNT; i++) {
+            QAction* action = menuResetMode->addAction(QString::fromLatin1(modeNames[i]));
+            action->setCheckable(true);
+            action->setData(i);
+            action->setChecked(i == settingResetMode.load());
+            modeGroup->addAction(action);
+        }
+
+        connect(modeGroup, &QActionGroup::triggered, this, [](QAction* action) {
+            const int mode = action->data().toInt();
+            settingResetMode.store(mode);
+            config["display_reset_mode"] = mode;
+            saveConfig();
+        });
+
+        QMenu*        menuResetMethod = menuOptions->addMenu("Reset Method");
+        QActionGroup* methodGroup     = new QActionGroup(this);
+        const char* const methodNames[RESET_METHOD_COUNT] = {
+            "Mode Reset (re-apply display modes)",
+            "Graphics Driver Reset (Win+Ctrl+Shift+B)"
+        };
+
+        for (int i = 0; i < RESET_METHOD_COUNT; i++) {
+            QAction* action = menuResetMethod->addAction(QString::fromLatin1(methodNames[i]));
+            action->setCheckable(true);
+            action->setData(i);
+            action->setChecked(i == settingResetMethod.load());
+            methodGroup->addAction(action);
+        }
+
+        connect(methodGroup, &QActionGroup::triggered, this, [](QAction* action) {
+            const int method = action->data().toInt();
+            settingResetMethod.store(method);
+            config["display_reset_method"] = method;
+            saveConfig();
+        });
+
+        menuOptions->addSeparator();
+
+        // Immediate, unconditional: lets the user check that the chosen method
+        // actually recovers the displays on their system.
+        QAction* resetNow = menuOptions->addAction("Reset Displays Now");
+        connect(resetNow, &QAction::triggered, this, []() { performDisplayReset(); });
+    }
 
     // ---- GPU combo box ----
     for (NvU32 i = 0; i < gpuCount; i++) {
@@ -596,10 +797,12 @@ bool limitnvpstate::init() {
     connect(ui.removeProcess, &QPushButton::clicked, this, &limitnvpstate::removeProcess);
 
     // ---- Initial state ----
-    if (setPState(hPhysicalGpus[gpuIndex],
-                  false,
-                  static_cast<unsigned int>(settingPStateLimit.load()),
-                  true) != 0) {
+    // One forced call with the state the trigger actually wants. The original
+    // always clamped first, so launching with an excepted game running clamped
+    // and then immediately unclamped it: two memory-clock changes instead of none.
+    // Forced because an abruptly killed previous instance may have left the
+    // driver clamped while our cache starts out as "unlimited".
+    if (applyStateNow(gpuIndex, trigger, true) != 0) {
         return fail("Error: Failed to set P-State");
     }
 
@@ -667,8 +870,8 @@ void limitnvpstate::unlimitTriggerChanged(int index) {
     config["unlimit_trigger"] = index;
     saveConfig();
 
-    // Start from a known state: the outgoing trigger may have left P0 set.
-    applyPState(false);
+    // Start from the state the new trigger wants, in one call.
+    applyStateNow(settingGpuIndex.load(), index, false);
 
     startTrigger(index);
 }
@@ -694,10 +897,7 @@ void limitnvpstate::selectedGPUChanged(int index) {
     // regardless of which GPU was selected.
     getAvailablePStates();
 
-    setPState(hPhysicalGpus[index],
-              false,
-              static_cast<unsigned int>(settingPStateLimit.load()),
-              true);
+    applyStateNow(index, config["unlimit_trigger"].get<int>(), false);
 
     lastForegroundPid.store(0, std::memory_order_relaxed);
 
@@ -891,6 +1091,13 @@ void limitnvpstate::releaseLimits() {
 
 void limitnvpstate::shutdown(int exitCode) {
     stopAllTriggers();
+
+    // A pending reset after we have released the limit would blink the
+    // displays for nothing.
+    if (QTimer* timer = displayResetTimer.load()) {
+        timer->stop();
+    }
+
     releaseLimits();
 
     // Otherwise the icon lingers in the notification area until it is hovered.

@@ -64,7 +64,11 @@ int initNvAPI() {
     return 0;
 }
 
-int setPState(NvPhysicalGpuHandle hPhysicalGpu, bool isUnlimit, unsigned int pStateLimit, bool force) {
+int setPState(NvPhysicalGpuHandle hPhysicalGpu, bool isUnlimit, unsigned int pStateLimit, bool force, bool* changed) {
+    if (changed) {
+        *changed = false;
+    }
+
     if (!pfnSetPstateLimits || !hPhysicalGpu) {
         return 1;
     }
@@ -88,7 +92,12 @@ int setPState(NvPhysicalGpuHandle hPhysicalGpu, bool isUnlimit, unsigned int pSt
             result = 1;
         } else {
             LOG(L"info: set P%u\n", limit);
-            isPStateUnlimited.store(isUnlimit, std::memory_order_release);
+
+            const bool previous = isPStateUnlimited.exchange(isUnlimit, std::memory_order_acq_rel);
+
+            if (changed) {
+                *changed = previous != isUnlimit;
+            }
         }
     }
 

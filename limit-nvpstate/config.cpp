@@ -85,7 +85,10 @@ nlohmann::json defaultConfig() {
         { "pstate_limit",            8                       },
         { "start_minimized",         false                   },
         { "unlimit_trigger",         0                       },
-        { "process_running_polling", 5000                    }
+        { "process_running_polling", 5000                    },
+        { "display_reset_mode",      0                       },
+        { "display_reset_method",    1                       },
+        { "display_reset_delay_ms",  3000                    }
     };
 }
 

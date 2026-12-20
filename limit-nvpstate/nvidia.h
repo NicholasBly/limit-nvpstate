@@ -22,12 +22,17 @@ int initNvAPI();
 //               changing the limit while already limited, or when switching
 //               GPUs (where the cache refers to the other GPU).
 //
+//   changed     optional; set to true when the call moved the GPU between the
+//               limited and unlimited states (as tracked by the cache). Used to
+//               decide whether a display reset is needed after a transition.
+//
 // Returns 0 on success.
 //
-// NOTE: the default argument lives here and here only. The original repeated
+// NOTE: the default arguments live here and here only. The original repeated
 // `= 0` in the definition in nvidia.cpp, which is ill-formed; it compiled only
 // because nvidia.cpp never included this header.
 int setPState(NvPhysicalGpuHandle hPhysicalGpu,
               bool                isUnlimit,
               unsigned int        pStateLimit = 0,
-              bool                force       = false);
+              bool                force       = false,
+              bool*               changed     = nullptr);

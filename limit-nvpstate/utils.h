@@ -23,10 +23,20 @@ std::wstring getProgramDirectory();
 // Returns a pointer into fullPath at the filename component. No allocation.
 const wchar_t* getBaseName(const wchar_t* fullPath);
 
-// HKLM\...\Run entry management. Both return false on failure rather than
-// terminating the process, which is what the original did.
+// Start-at-sign-in management, via a Task Scheduler logon task that runs with
+// highest privileges. Both return false on failure rather than terminating the
+// process, which is what the original did.
+//
+// Up to 5.3.0 this used an HKLM\...\Run value. The executable is manifested
+// requireAdministrator, and Windows does not reliably launch elevated programs
+// from Run keys at sign-in (it depends on the UAC prompt policy and can block
+// them silently), so the checkbox could show "enabled" while nothing started.
 bool isAddedToStartup();
 bool addToStartup(bool isEnabled);
+
+// Moves a pre-5.3.1 Run-key entry over to the logon task. Returns true if an old
+// entry was found and successfully migrated.
+bool migrateLegacyStartup();
 
 // Writes the base filename of the image backing `pid` into `out`.
 // Returns false if the process could not be opened or queried.

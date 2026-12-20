@@ -134,6 +134,7 @@
   <ItemGroup>
     <ClCompile Include="about.cpp" />
     <ClCompile Include="config.cpp" />
+    <ClCompile Include="display.cpp" />
     <ClCompile Include="nvidia.cpp" />
     <ClCompile Include="utils.cpp" />
     <QtRcc Include="limitnvpstate.qrc" />
@@ -146,6 +147,7 @@
   <ItemGroup>
     <QtMoc Include="about.h" />
     <ClInclude Include="config.h" />
+    <ClInclude Include="display.h" />
     <ClInclude Include="log.h" />
     <ClInclude Include="nvidia.h" />
     <ClInclude Include="resource.h" />
