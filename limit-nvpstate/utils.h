@@ -34,12 +34,15 @@ const wchar_t* getBaseName(const wchar_t* fullPath);
 bool isAddedToStartup();
 bool addToStartup(bool isEnabled);
 
-// Moves a pre-5.3.1 Run-key entry over to the logon task. Returns true if an old
-// entry was found and successfully migrated.
+// Moves pre-5.3.1 Run-key entries (64-bit view, or the 32-bit one that 5.2.1 and
+// earlier wrote) over to the logon task. Returns true if an old entry was found
+// and successfully migrated.
 bool migrateLegacyStartup();
 
 // Writes the base filename of the image backing `pid` into `out`.
-// Returns false if the process could not be opened or queried.
+// Tries a limited-access handle first, then a process snapshot (for processes
+// that refuse OpenProcess, e.g. games protected by anti-cheat).
+// Returns false if neither found the process.
 bool getProcessNameByPID(DWORD pid, wchar_t* out, size_t cch);
 
 std::string  wideToUtf8(const wchar_t* str);

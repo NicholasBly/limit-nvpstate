@@ -16,6 +16,14 @@
     <WindowsTargetPlatformVersion Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'">10.0</WindowsTargetPlatformVersion>
     <WindowsTargetPlatformVersion Condition="'$(Configuration)|$(Platform)' == 'Release|x64'">10.0</WindowsTargetPlatformVersion>
     <QtMsBuild Condition="'$(QtMsBuild)'=='' OR !Exists('$(QtMsBuild)\qt.targets')">$(SolutionDir)QtMsBuild</QtMsBuild>
+    <!-- Program version, compiled in as APP_VERSION (see version.h). build.ps1 -Version overrides it. -->
+    <AppVersion Condition="'$(AppVersion)' == ''">5.4.0-dev</AppVersion>
+    <!-- Test builds only (tests/integration/build_windows.ps1, LimitnvTestBuild=true):
+         the test defines, the UI test hook, and the mock NVAPI library. Empty for
+         real builds. (The define list lives here: a ";" on the MSBuild command line
+         would split it.) -->
+    <LimitnvTestDefines Condition="'$(LimitnvTestBuild)' == 'true'">LIMITNV_TEST_HOOKS;LIMITNV_UPDATE_TEST</LimitnvTestDefines>
+    <NvapiLib Condition="'$(NvapiLib)' == ''">$(SolutionDir)nvapi\amd64\nvapi64.lib</NvapiLib>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x64'" Label="Configuration">
@@ -92,8 +100,8 @@
       <LanguageStandard>stdcpp17</LanguageStandard>
       <ConformanceMode>true</ConformanceMode>
       <WarningLevel>Level3</WarningLevel>
-      <SDLCheck>false</SDLCheck>
-      <PreprocessorDefinitions>NDEBUG;WIN32_LEAN_AND_MEAN;NOMINMAX;QT_NO_DEBUG;QT_NO_DEBUG_OUTPUT;QT_NO_INFO_OUTPUT;QT_NO_WARNING_OUTPUT;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>$(LimitnvTestDefines);APP_VERSION=$(AppVersion);NDEBUG;WIN32_LEAN_AND_MEAN;NOMINMAX;QT_NO_DEBUG;QT_NO_DEBUG_OUTPUT;QT_NO_INFO_OUTPUT;QT_NO_WARNING_OUTPUT;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>/Gw /Zc:inline /utf-8 %(AdditionalOptions)</AdditionalOptions>
       <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
@@ -108,7 +116,7 @@
         useless one. build.ps1 does not copy it into the package.
       -->
       <GenerateDebugInformation>DebugFull</GenerateDebugInformation>
-      <AdditionalDependencies>$(SolutionDir)nvapi\amd64\nvapi64.lib;Shlwapi.lib;Kernel32.lib;Advapi32.lib;User32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(NvapiLib);Shlwapi.lib;Kernel32.lib;Advapi32.lib;User32.lib;Winhttp.lib;Bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
     </Link>
   </ItemDefinitionGroup>
@@ -120,14 +128,14 @@
       <ConformanceMode>true</ConformanceMode>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_DEBUG;WIN32_LEAN_AND_MEAN;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>$(LimitnvTestDefines);APP_VERSION=$(AppVersion);_DEBUG;WIN32_LEAN_AND_MEAN;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>$(SolutionDir)nvapi\amd64\nvapi64.lib;Shlwapi.lib;Kernel32.lib;Advapi32.lib;User32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(NvapiLib);Shlwapi.lib;Kernel32.lib;Advapi32.lib;User32.lib;Winhttp.lib;Bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
     </Link>
   </ItemDefinitionGroup>
@@ -136,6 +144,10 @@
     <ClCompile Include="config.cpp" />
     <ClCompile Include="display.cpp" />
     <ClCompile Include="nvidia.cpp" />
+    <ClCompile Include="pstatepolicy.cpp" />
+    <ClCompile Include="updater.cpp" />
+    <ClCompile Include="updaterules.cpp" />
+    <ClCompile Include="updatetxn.cpp" />
     <ClCompile Include="utils.cpp" />
     <QtRcc Include="limitnvpstate.qrc" />
     <QtUic Include="about.ui" />
@@ -143,6 +155,7 @@
     <QtMoc Include="limitnvpstate.h" />
     <ClCompile Include="limitnvpstate.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="$(LimitnvTestHook)" Condition="'$(LimitnvTestHook)' != ''" />
   </ItemGroup>
   <ItemGroup>
     <QtMoc Include="about.h" />
@@ -150,8 +163,14 @@
     <ClInclude Include="display.h" />
     <ClInclude Include="log.h" />
     <ClInclude Include="nvidia.h" />
+    <ClInclude Include="pstatepolicy.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="updater.h" />
+    <ClInclude Include="updaterules.h" />
+    <ClInclude Include="updatetxn.h" />
+    <ClInclude Include="testhooks.h" />
     <ClInclude Include="utils.h" />
+    <ClInclude Include="version.h" />
   </ItemGroup>
   <ItemGroup>
     <CopyFileToFolders Include="config.json">

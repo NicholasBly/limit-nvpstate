@@ -2,21 +2,26 @@
 #include <log.h>
 
 #include <Shlwapi.h>
+#include <tlhelp32.h>
 #include <vector>
 
 namespace {
 
 constexpr wchar_t TASK_NAME[] = L"limit-nvpstate";
 
-// Pre-5.3.1 startup entry. Kept only so it can be found and removed.
-constexpr wchar_t KEY_PATH_RUN[]      = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t KEY_PATH_APPROVED[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
-constexpr wchar_t KEY_NAME_RUN[]      = L"limit-nvpstate";
+// Pre-5.3.1 startup entries. Kept only so they can be found and removed. 5.2.1
+// and earlier wrote to the 32-bit view (Wow6432Node), later versions to the
+// 64-bit one, and Windows runs both at sign-in. Each has an enabled/disabled flag
+// that Task Manager keeps; a stale "disabled" would otherwise outlive its entry.
+constexpr wchar_t KEY_PATH_RUN[]        = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t KEY_PATH_APPROVED[]   = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+constexpr wchar_t KEY_PATH_APPROVED32[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32";
+constexpr wchar_t KEY_NAME_RUN[]        = L"limit-nvpstate";
 
-bool legacyRunEntryExists() {
+bool runValueExists(REGSAM view) {
     HKEY hKey = nullptr;
 
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, KEY_PATH_RUN, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &hKey) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, KEY_PATH_RUN, 0, KEY_QUERY_VALUE | view, &hKey) != ERROR_SUCCESS) {
         return false;
     }
 
@@ -26,19 +31,24 @@ bool legacyRunEntryExists() {
     return result == ERROR_SUCCESS;
 }
 
-void removeLegacyRunEntry() {
-    // The Run value itself, plus the enabled/disabled flag Task Manager keeps for
-    // it. A stale "disabled" flag would otherwise outlive the entry.
-    const wchar_t* const paths[] = { KEY_PATH_RUN, KEY_PATH_APPROVED };
+bool legacyRunEntryExists() {
+    return runValueExists(KEY_WOW64_64KEY) || runValueExists(KEY_WOW64_32KEY);
+}
 
-    for (const wchar_t* path : paths) {
-        HKEY hKey = nullptr;
+void deleteRunValue(const wchar_t* path, REGSAM view) {
+    HKEY hKey = nullptr;
 
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
-            RegDeleteValueW(hKey, KEY_NAME_RUN);
-            RegCloseKey(hKey);
-        }
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_SET_VALUE | view, &hKey) == ERROR_SUCCESS) {
+        RegDeleteValueW(hKey, KEY_NAME_RUN);
+        RegCloseKey(hKey);
     }
+}
+
+void removeLegacyRunEntries() {
+    deleteRunValue(KEY_PATH_RUN,        KEY_WOW64_64KEY);
+    deleteRunValue(KEY_PATH_RUN,        KEY_WOW64_32KEY);
+    deleteRunValue(KEY_PATH_APPROVED,   KEY_WOW64_64KEY);
+    deleteRunValue(KEY_PATH_APPROVED32, KEY_WOW64_64KEY);
 }
 
 // Runs %SystemRoot%\System32\schtasks.exe without a console window and returns
@@ -191,6 +201,62 @@ bool writeUtf16File(const std::wstring& path, const std::wstring& text) {
     return ok != 0;
 }
 
+// Fallback for processes that refuse OpenProcess, which anti-cheat drivers can
+// do for a game's own process. A full snapshot is slow, so it only runs when
+// the fast path has already failed.
+bool getProcessNameFromSnapshot(DWORD pid, wchar_t* out, size_t cch) {
+    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+
+    if (hSnapshot == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    PROCESSENTRY32W entry = {};
+    entry.dwSize          = sizeof(entry);
+
+    bool found = false;
+
+    if (Process32FirstW(hSnapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID == pid) {
+                found = wcscpy_s(out, cch, entry.szExeFile) == 0;
+                break;
+            }
+        } while (Process32NextW(hSnapshot, &entry));
+    }
+
+    CloseHandle(hSnapshot);
+    return found;
+}
+
+bool getProcessNameFromHandle(DWORD pid, wchar_t* out, size_t cch) {
+    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+
+    if (!hProcess) {
+        return false;
+    }
+
+    bool ok = false;
+
+    wchar_t fullPath[MAX_PATH];
+    DWORD   size = MAX_PATH;
+
+    if (QueryFullProcessImageNameW(hProcess, 0, fullPath, &size)) {
+        ok = wcscpy_s(out, cch, PathFindFileNameW(fullPath)) == 0;
+    } else if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        // Rare: paths longer than MAX_PATH.
+        std::vector<wchar_t> buffer(32768);
+        size = static_cast<DWORD>(buffer.size());
+
+        if (QueryFullProcessImageNameW(hProcess, 0, buffer.data(), &size)) {
+            ok = wcscpy_s(out, cch, PathFindFileNameW(buffer.data())) == 0;
+        }
+    }
+
+    CloseHandle(hProcess);
+    return ok;
+}
+
 } // namespace
 
 std::wstring getProgramPath() {
@@ -234,13 +300,14 @@ const wchar_t* getBaseName(const wchar_t* fullPath) {
 }
 
 bool isAddedToStartup() {
-    return runSchtasks(std::wstring(L"/Query /TN \"") + TASK_NAME + L"\"") == 0;
+    // An old entry counts: it does start the program until it is migrated.
+    return legacyRunEntryExists() || runSchtasks(std::wstring(L"/Query /TN \"") + TASK_NAME + L"\"") == 0;
 }
 
 bool addToStartup(bool isEnabled) {
     if (!isEnabled) {
         runSchtasks(std::wstring(L"/Delete /TN \"") + TASK_NAME + L"\" /F");
-        removeLegacyRunEntry();
+        removeLegacyRunEntries();
         return !isAddedToStartup();
     }
 
@@ -269,7 +336,7 @@ bool addToStartup(bool isEnabled) {
 
     // Never leave both mechanisms registered: that would start two copies
     // (the second exits on the single-instance mutex, but only after racing it).
-    removeLegacyRunEntry();
+    removeLegacyRunEntries();
     return true;
 }
 
@@ -292,40 +359,11 @@ bool getProcessNameByPID(DWORD pid, wchar_t* out, size_t cch) {
         return false;
     }
 
-    // PROCESS_QUERY_LIMITED_INFORMATION succeeds against protected and elevated
-    // processes where PROCESS_QUERY_INFORMATION | PROCESS_VM_READ fails, and
-    // QueryFullProcessImageNameW does not need the module list to be readable.
-    //
-    // Between them this removes the CreateToolhelp32Snapshot fallback the
-    // original needed -- a full system process snapshot that could fire on an
-    // ordinary alt-tab.
-    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-
-    if (!hProcess) {
-        return false;
-    }
-
-    wchar_t fullPath[MAX_PATH];
-    DWORD   size = MAX_PATH;
-
-    if (QueryFullProcessImageNameW(hProcess, 0, fullPath, &size)) {
-        CloseHandle(hProcess);
-        return wcscpy_s(out, cch, PathFindFileNameW(fullPath)) == 0;
-    }
-
-    // Rare: paths longer than MAX_PATH.
-    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-        std::vector<wchar_t> buffer(32768);
-        size = static_cast<DWORD>(buffer.size());
-
-        if (QueryFullProcessImageNameW(hProcess, 0, buffer.data(), &size)) {
-            CloseHandle(hProcess);
-            return wcscpy_s(out, cch, PathFindFileNameW(buffer.data())) == 0;
-        }
-    }
-
-    CloseHandle(hProcess);
-    return false;
+    // PROCESS_QUERY_LIMITED_INFORMATION works against most protected and
+    // elevated processes, and QueryFullProcessImageNameW does not need the
+    // module list to be readable. When even that is refused, fall back to a
+    // snapshot like the original did.
+    return getProcessNameFromHandle(pid, out, cch) || getProcessNameFromSnapshot(pid, out, cch);
 }
 
 std::string wideToUtf8(const wchar_t* str) {

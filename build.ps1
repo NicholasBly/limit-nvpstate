@@ -1,5 +1,16 @@
 #Requires -Version 5.1
+param(
+    # Compiled in as the program version (About box, Check for updates).
+    # Empty: the project's default (a -dev version).
+    [string] $Version = ""
+)
+
 $ErrorActionPreference = "Stop"
+
+if ($Version -and $Version -notmatch '^[0-9]{1,9}(\.[0-9]{1,9}){0,3}$') {
+    Write-Host "error: -Version must look like 5.3.0 (got '$Version')" -ForegroundColor Red
+    exit 1
+}
 
 # ---------------------------------------------------------------------------
 # Changes from the original:
@@ -29,12 +40,16 @@ function Invoke-Build {
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
     # ---- compile ----
+    $versionArgs = @()
+    if ($Version) { $versionArgs = @("-p:AppVersion=$Version") }
+
     MSBuild.exe ".\limit-nvpstate.sln" `
         -p:Configuration=Release `
         -p:Platform=x64 `
+        @versionArgs `
         -m `
         -nologo `
-        -v:minimal
+        -v:minimal | Out-Host
 
     if ($LASTEXITCODE -ne 0) {
         Write-Host "error: build failed (exit code $LASTEXITCODE)" -ForegroundColor Red
@@ -48,8 +63,18 @@ function Invoke-Build {
         return 1
     }
 
+    # The updater helper (second project in the solution); every release
+    # needs it, and the app refuses an update package without it.
+    $helperPath = ".\x64\Release\limit-nvpstate-updater.exe"
+
+    if (-not (Test-Path $helperPath)) {
+        Write-Host "error: $helperPath was not produced" -ForegroundColor Red
+        return 1
+    }
+
     # ---- stage ----
     Copy-Item $exePath          $stageDir
+    Copy-Item $helperPath       $stageDir
     Copy-Item ".\x64\Release\config.json" $stageDir
 
     # ---- Qt runtime ----
@@ -62,7 +87,7 @@ function Invoke-Build {
         --no-virtualkeyboard `
         --no-quick-import `
         --no-webkit2 `
-        --no-compiler-runtime
+        --no-compiler-runtime | Out-Host
 
     if ($LASTEXITCODE -ne 0) {
         Write-Host "error: windeployqt failed (exit code $LASTEXITCODE)" -ForegroundColor Red
@@ -103,6 +128,9 @@ function Invoke-Build {
     return 0
 }
 
+# Everything above writes with Write-Host/Out-Host, so the only thing on the
+# output stream is the return code. (Before, MSBuild's output was captured into
+# $exitCode: errors were never shown and the step could not fail.)
 $exitCode = Invoke-Build
 Write-Host
-exit $exitCode
+exit ([int]($exitCode | Select-Object -Last 1))
